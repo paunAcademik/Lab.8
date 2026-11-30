@@ -1,3 +1,6 @@
 linux/bridge_v1
 linux/bridge_final
 linux/verify_log
+windows/bridge_win.exe
+windows/verify_log.exe
+windows/*.obj
