@@ -130,12 +130,12 @@ int main(int argc, char **argv) {
                 errors++;
             }
 
-            /* Update counters for remaining waiting cars */
+           /* Update counters for remaining waiting cars */
             for (int j = 1; j < MAX_ID; j++) {
-                if (cars[j].seen && cars[j].stage == 1) {
+                if (cars[j].seen && cars[j].stage == 1 && c->req_line > cars[j].req_line) {
                     if (cars[j].dir != d) {
                         cars[j].opp_entered++;
-                    } else if (c->req_line > cars[j].req_line) {
+                    } else {
                         cars[j].same_overtaken++;
                     }
                 }
