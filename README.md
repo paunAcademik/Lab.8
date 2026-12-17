@@ -1,48 +1,28 @@
-# Tema SO — Podul cu greutate limitată
+# Podul cu greutate limitată
 
-## Parametrii variantei
-- **W = 5** — greutatea maximă admisă simultan pe pod (tone)
-- **K = 2** — numărul maxim de mașini din sens opus care pot intra înaintea unei mașini ce așteaptă
-- **P = 2** — numărul maxim de mașini din același sens, sosite ulterior, care pot depăși o mașină ce așteaptă
-- **Tipuri de mașini:** doar `NORM` (fără ambulanțe)
-- **Mecanisme Linux:** procese (`fork`), memorie partajată POSIX (`shm_open`, `mmap`), semafoare cu nume (`sem_open`, `sem_wait`, `sem_post`), fără *busy-waiting* (*Pass-the-Baton*)
-- **Mecanisme Windows:** procese (`CreateProcessA`), memorie partajată (`CreateFileMappingA`, `MapViewOfFile`), semafoare cu nume (`CreateSemaphoreA`, `OpenSemaphoreA`), fără *busy-waiting* (*Pass-the-Baton*)
+**Valorile variantei:** W = 5, K = 2, P = 2.  
+**Sincronizare:** procese, memorie partajată și obiecte cu nume (`shm_open`/`mmap` și semafoare cu nume `sem_open` pe Linux; `CreateFileMapping`/`MapViewOfFile` și `CreateSemaphore` cu nume pe Windows).
+
+## Arhitectura soluției
+- Starea comună (`StarePartajata`: `greutate_pod`, `nr_pe_pod`, `sens_pod`, `timp_start`, vectorul `coada[]` și informațiile din `cereri[]`) este alocată în memorie partajată, accesibilă tuturor proceselor-mașină.
+- Semaforul binar cu nume `lacat` (valoare inițială 1) protejează exclusiv accesul la memoria partajată și scrierea în fișierul de log.
+- Fiecare proces-mașină `i` are propriul semafor cu nume (`go_i`, valoare inițială 0), pe care așteaptă blocant (fără busy-waiting) până primește permisiunea de intrare.
+- Cererile de acces sunt adăugate la finalul vectorului `coada[]`, în ordinea sosirii.
+- La fiecare schimbare de stare (`REQ` sau `EXIT`), procesul care deține `lacat` apelează `actualizeaza_coada()`. Funcția parcurge coada de la cea mai veche mașină spre cea mai nouă, actualizează starea podului pentru fiecare mașină admisă și o trezește cu `sem_post` / `ReleaseSemaphore` („predarea ștafetei”).
 
 ## Cum sunt respectate regulile f) și g)
-În memoria partajată, fiecare mașină aflată în starea `WAITING` reține numărul de ordine al cererii (`req_seq`) și două contoare actualizate atomic la fiecare eveniment `ENTER`:
+Fiecare cerere reține două contoare:
+- `depasiri_opus`: câte mașini din **sens opus**, venite după ea, au intrat înaintea ei;
+- `depasiri_acelasi`: câte mașini din **același sens**, venite după ea, au intrat înaintea ei.
 
-- **Regula f) (`K = 2`):** `opp_entered` numără câte mașini din sens opus au intrat pe pod după momentul `REQ` al mașinii respective. Cât timp în sensul opus așteaptă cel puțin o mașină cu `opp_entered >= K`, nu se mai admit mașini noi din sensul curent; podul se golește, iar prioritatea trece la sensul cu `opp_entered` maxim (sau, la egalitate, la sensul cu cel mai mic `req_seq`).
-- **Regula g) (`P = 2`):** `same_overtaken` numără câte mașini din același sens, cu `req_seq` mai mare, au intrat înaintea mașinii respective. Coada sensului curent este parcursă în ordine FIFO după `req_seq`: dacă o mașină mai grea nu încape momentan și are deja `same_overtaken >= P`, parcurgerea se oprește, blocând depășirea ei de către mașini mai ușoare sosite ulterior până când greutatea de pe pod scade suficient ca ea să intre.
+În `este_permis(poz)`, pe lângă verificările pentru sens (a) și greutate (b), se parcurg toate mașinile mai vechi din coadă (`0 .. poz-1`). Mașina de pe poziția `poz` nu poate intra dacă una din fața ei și-a atins limita:
+- același sens și `depasiri_acelasi >= P` (altfel s-ar încălca g);
+- sens opus și `depasiri_opus >= K` (altfel s-ar încălca f).
 
-## De ce regulile f) și g) nu contrazic regula e)
-Regula **e)** interzice reținerea *fără motiv* a unei mașini: dacă pe pod nu sunt mașini din sens opus, greutatea ei încape și nu așteaptă nicio mașină din sens opus, mașina trebuie să intre.
+Atunci când o mașină este admisă, se incrementează contorul corespunzător pentru toate mașinile rămase înaintea ei în coadă. Astfel niciun contor nu poate depăși K = 2, respectiv P = 2.
 
-- **Față de regula f):** blocarea indusă de limita `K` intervine exclusiv când există cel puțin o mașină care așteaptă din sens opus, situație în care premisa regulii e) („nu așteaptă nicio mașină din sens opus”) nu este îndeplinită.
-- **Față de regula g):** o mașină mai ușoară este reținută doar când o mașină mai veche și mai grea din același sens a fost deja depășită de `P` ori. Reținerea are un motiv justificat (prevenirea înfometării impusă de regula g) și este temporară: imediat ce mașina grea intră, *Pass-the-Baton* trezește instantaneu și mașinile mai ușoare care încap alături de ea.
-
-## Compilare și rulare
-
-### Linux
-```bash
-cd linux
-gcc -Wall -Wextra -O2 v1_no_starvation.c -o bridge_v1 -pthread -lrt
-./bridge_v1 opp log_v1_opp.txt
-./bridge_v1 heavy log_v1_heavy.txt
-
-gcc -Wall -Wextra -O2 v2_final_linux.c -o bridge_final -pthread -lrt
-./bridge_final 60 bridge_linux.log
-
-gcc -Wall -Wextra -O2 verify_log.c -o verify_log
-./verify_log bridge_linux.log
-```
-
-### Windows (MinGW)
-```bash
-cd windows
-gcc -Wall -Wextra -O2 v2_final_windows.c -o bridge_win.exe
-./bridge_win.exe 60 bridge_windows.log
-
-gcc -Wall -Wextra -O2 ../linux/verify_log.c -o verify_log.exe
-./verify_log.exe bridge_windows.log
-```
-EOF
+## De ce f) și g) nu contrazic regula e)
+Regula e) interzice ca o mașină să fie ținută pe loc **fără motiv**, aplicându-se doar când pe pod nu sunt mașini din sens opus, greutatea ei încape și **nu așteaptă nicio mașină din sens opus**.
+- **f)** blochează o mașină doar când există cel puțin o mașină din sens opus care așteaptă (`depasiri_opus == K`). În acest caz, condiția din e) nu este îndeplinită, deci regulile nu se suprapun.
+- **g)** blochează o mașină doar când o mașină mai veche, din același sens, a fost deja depășită de P ori — exact motivul permis de e) pentru a preveni depășirea a P+1-a oară.
+- **Lipsa blocajului și a înfometării:** Prima mașină din coadă (`poz = 0`) nu are pe nimeni în fața ei, deci nu poate fi oprită de f) sau g). De îndată ce podul se eliberează sau ajunge în sensul ei și îi încape greutatea, intră garantat.
