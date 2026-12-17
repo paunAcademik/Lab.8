@@ -1,299 +1,235 @@
-#define _DEFAULT_SOURCE
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <semaphore.h>
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <semaphore.h>
+#include <time.h>
 
-#define MAX_CARS 128
-#define W_MAX 5
+#define MAX_GREUTATE 5   /* W = 5 (regula b) */
+#define MAX_OPUS     2   /* K = 2 (regula f) */
+#define MAX_ACELASI  2   /* P = 2 (regula g) */
+#define MAX_MASINI   256
 
-#define SHM_NAME "/pod_v1_shm_7"
-#define MUTEX_NAME "/pod_v1_mutex_7"
-#define CAR_SEM_FMT "/pod_v1_car_7_%d"
-
-enum { DIR_NONE = -1, DIR_N = 0, DIR_S = 1 };
-enum { STATE_INIT = 0, STATE_WAITING = 1, STATE_ON_BRIDGE = 2, STATE_DONE = 3 };
+#define SHM_NAME "/podul_shm_var67"
+#define MTX_NAME "/podul_mtx_var67"
 
 typedef struct {
     int id;
-    int dir;
-    int weight;
-    int req_seq;
-    int state;
-} CarInfo;
+    char sens;
+    int greutate;
+    int depasiri_opus;
+    int depasiri_acelasi;
+} Cerere;
 
 typedef struct {
-    int num_cars;
-    int on_bridge_count;
-    int on_bridge_weight;
-    int current_dir;
-    int next_seq;
-    long long last_ts;
-    struct timespec start_time;
-    CarInfo cars[MAX_CARS];
-} SharedState;
+    int greutate_pod;
+    int nr_pe_pod;
+    char sens_pod;
+    struct timespec timp_start;
+    int nr_asteapta;
+    int coada[MAX_MASINI];          /* indecsii masinilor care asteapta */
+    Cerere cereri[MAX_MASINI];
+} StarePartajata;
 
-typedef struct {
-    int dir;
-    int weight;
-    int arrival_ms;
-    int cross_ms;
-} CarSpec;
+static StarePartajata *stare = NULL;
+static sem_t *lacat = NULL;
+static char nume_log[256] = "podul.log";
 
-static long long get_timestamp_us(SharedState *shm) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    long long ts = (now.tv_sec - shm->start_time.tv_sec) * 1000000LL +
-                   (now.tv_nsec - shm->start_time.tv_nsec) / 1000LL;
-    if (ts < shm->last_ts) {
-        ts = shm->last_ts;
-    }
-    shm->last_ts = ts;
-    return ts;
+static void dormi_ms(int ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
 }
 
-static void log_event(SharedState *shm, int log_fd, int idx, const char *event) {
-    char buf[128];
-    long long ts = get_timestamp_us(shm);
-    int len = snprintf(buf, sizeof(buf), "%lld %d %c %d NORM %s %d\n",
-                       ts,
-                       shm->cars[idx].id,
-                       (shm->cars[idx].dir == DIR_N) ? 'N' : 'S',
-                       shm->cars[idx].weight,
-                       event,
-                       shm->on_bridge_weight);
-    if (len > 0) {
-        ssize_t ignored = write(log_fd, buf, (size_t)len);
-        (void)ignored;
+static long timp_us(void) {
+    struct timespec acum;
+    clock_gettime(CLOCK_MONOTONIC, &acum);
+    return (acum.tv_sec - stare->timp_start.tv_sec) * 1000000L +
+           (acum.tv_nsec - stare->timp_start.tv_nsec) / 1000L;
+}
+
+static void scrie_log(int id, char sens, int greutate, const char *ev) {
+    FILE *f = fopen(nume_log, "a");
+    if (f) {
+        fprintf(f, "%ld %d %c %d NORM %s %d\n",
+                timp_us(), id, sens, greutate, ev, stare->greutate_pod);
+        fclose(f);
     }
 }
 
-/* Fara protectie la infometare: respecta doar a), b) si e) */
-static int find_next_eligible_v1(const SharedState *shm) {
-    int best = -1;
+static void nume_sem_masina(int id, char *buf, size_t sz) {
+    snprintf(buf, sz, "/podul_go_%d", id);
+}
 
-    if (shm->on_bridge_count == 0) {
-        int best_seq = INT_MAX;
-        for (int i = 0; i < shm->num_cars; i++) {
-            if (shm->cars[i].state == STATE_WAITING && shm->cars[i].req_seq < best_seq) {
-                best_seq = shm->cars[i].req_seq;
-                best = i;
+
+static int este_permis(int poz) {
+    Cerere *m = &stare->cereri[stare->coada[poz]];
+    if (stare->nr_pe_pod > 0 && stare->sens_pod != m->sens)
+        return 0;
+    if (stare->greutate_pod + m->greutate > MAX_GREUTATE)
+        return 0;
+    return 1; // V1: fara protectie la infometare 
+}
+
+static void actualizeaza_coada(void) {
+    int i = 0;
+    while (i < stare->nr_asteapta) {
+        if (este_permis(i)) {
+            int idx = stare->coada[i];
+            Cerere *m = &stare->cereri[idx];
+
+            for (int j = 0; j < i; j++) {
+                Cerere *veche = &stare->cereri[stare->coada[j]];
+                if (veche->sens == m->sens)
+                    veche->depasiri_acelasi++;
+                else
+                    veche->depasiri_opus++;
             }
-        }
-        return best;
-    }
 
-    int d = shm->current_dir;
-    int best_seq = INT_MAX;
-    for (int i = 0; i < shm->num_cars; i++) {
-        const CarInfo *c = &shm->cars[i];
-        if (c->state == STATE_WAITING &&
-            c->dir == d &&
-            shm->on_bridge_weight + c->weight <= W_MAX) {
-            if (c->req_seq < best_seq) {
-                best_seq = c->req_seq;
-                best = i;
+            for (int j = i; j < stare->nr_asteapta - 1; j++)
+                stare->coada[j] = stare->coada[j + 1];
+            stare->nr_asteapta--;
+
+            stare->sens_pod = m->sens;
+            stare->nr_pe_pod++;
+            stare->greutate_pod += m->greutate;
+            scrie_log(m->id, m->sens, m->greutate, "ENTER");
+
+            char sname[64];
+            nume_sem_masina(m->id, sname, sizeof(sname));
+            sem_t *go = sem_open(sname, 0);
+            if (go != SEM_FAILED) {
+                sem_post(go);
+                sem_close(go);
             }
+        } else {
+            i++;
         }
     }
-    return best;
 }
 
-static void enter_bridge_locked(SharedState *shm, int log_fd, int idx) {
-    shm->cars[idx].state = STATE_ON_BRIDGE;
-    shm->current_dir = shm->cars[idx].dir;
-    shm->on_bridge_count++;
-    shm->on_bridge_weight += shm->cars[idx].weight;
-    log_event(shm, log_fd, idx, "ENTER");
-}
+static void proces_masina(int idx, int id, char sens, int greutate, int trav_ms) {
+    char sname[64];
+    nume_sem_masina(id, sname, sizeof(sname));
+    sem_t *go = sem_open(sname, 0);
 
-static void car_process(int idx, SharedState *shm, sem_t *mutex,
-                        sem_t **car_sems, int log_fd,
-                        int arrival_ms, int cross_ms) {
-    if (arrival_ms > 0) {
-        usleep((useconds_t)arrival_ms * 1000U);
-    }
+    /* 1. REQ */
+    sem_wait(lacat);
+    stare->cereri[idx].id = id;
+    stare->cereri[idx].sens = sens;
+    stare->cereri[idx].greutate = greutate;
+    stare->cereri[idx].depasiri_opus = 0;
+    stare->cereri[idx].depasiri_acelasi = 0;
+    stare->coada[stare->nr_asteapta++] = idx;
+    scrie_log(id, sens, greutate, "REQ");
+    actualizeaza_coada();
+    sem_post(lacat);
 
-    sem_wait(mutex);
-    shm->cars[idx].req_seq = ++shm->next_seq;
-    shm->cars[idx].state = STATE_WAITING;
-    log_event(shm, log_fd, idx, "REQ");
+    /* Asteptare blocanta */
+    sem_wait(go);
 
-    int next = find_next_eligible_v1(shm);
-    if (next == idx) {
-        enter_bridge_locked(shm, log_fd, idx);
-        int another = find_next_eligible_v1(shm);
-        if (another != -1) {
-            sem_post(car_sems[another]);
-        } else {
-            sem_post(mutex);
-        }
-    } else {
-        if (next != -1) {
-            sem_post(car_sems[next]);
-        } else {
-            sem_post(mutex);
-        }
+    /* 2. Traversare */
+    dormi_ms(trav_ms);
 
-        sem_wait(car_sems[idx]);
-        enter_bridge_locked(shm, log_fd, idx);
-        int another = find_next_eligible_v1(shm);
-        if (another != -1) {
-            sem_post(car_sems[another]);
-        } else {
-            sem_post(mutex);
-        }
-    }
+    /* 3. EXIT */
+    sem_wait(lacat);
+    stare->nr_pe_pod--;
+    stare->greutate_pod -= greutate;
+    scrie_log(id, sens, greutate, "EXIT");
+    actualizeaza_coada();
+    sem_post(lacat);
 
-    usleep((useconds_t)cross_ms * 1000U);
-
-    sem_wait(mutex);
-    shm->on_bridge_count--;
-    shm->on_bridge_weight -= shm->cars[idx].weight;
-    if (shm->on_bridge_count == 0) {
-        shm->current_dir = DIR_NONE;
-    }
-    shm->cars[idx].state = STATE_DONE;
-    log_event(shm, log_fd, idx, "EXIT");
-
-    int after = find_next_eligible_v1(shm);
-    if (after != -1) {
-        sem_post(car_sems[after]);
-    } else {
-        sem_post(mutex);
-    }
-
+    sem_close(go);
     _exit(0);
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s <opp|heavy> <log_file>\n", argv[0]);
-        return 1;
-    }
+    int n = 60;
+    unsigned seed = (unsigned)time(NULL);
+    int mod = 0; /* 0=aleator, 1=scenariu1, 2=scenariu2 */
 
-    const char *mode = argv[1];
-    const char *log_path = argv[2];
-    CarSpec specs[MAX_CARS];
-    int n = 0;
-
-    if (strcmp(mode, "opp") == 0) {
-        /* Scenariul 1: masina S (id 2) asteapta in timp ce 8 masini N intra inaintea ei */
-        specs[n++] = (CarSpec){DIR_N, 2, 0, 90};
-        specs[n++] = (CarSpec){DIR_S, 2, 15, 30};
-        for (int i = 0; i < 8; i++) {
-            specs[n++] = (CarSpec){DIR_N, 1, 25 + i * 20, 60};
-        }
-    } else if (strcmp(mode, "heavy") == 0) {
-        /* Scenariul 2: masina grea N (id 2, 3t) depasita de 7 masini usoare N (1t) */
-        specs[n++] = (CarSpec){DIR_N, 3, 0, 220};
-        specs[n++] = (CarSpec){DIR_N, 3, 10, 30};
-        for (int i = 0; i < 7; i++) {
-            specs[n++] = (CarSpec){DIR_N, 1, 25 + i * 25, 35};
-        }
+    if (argc > 1 && strcmp(argv[1], "scenariu1") == 0) {
+        mod = 1; n = 21;
+        if (argc > 2) strncpy(nume_log, argv[2], sizeof(nume_log) - 1);
+    } else if (argc > 1 && strcmp(argv[1], "scenariu2") == 0) {
+        mod = 2; n = 21;
+        if (argc > 2) strncpy(nume_log, argv[2], sizeof(nume_log) - 1);
     } else {
-        fprintf(stderr, "Invalid mode '%s'. Use 'opp' or 'heavy'.\n", mode);
-        return 1;
+        if (argc > 1) n = atoi(argv[1]);
+        if (argc > 2) seed = (unsigned)strtoul(argv[2], NULL, 10);
+        if (argc > 3) strncpy(nume_log, argv[3], sizeof(nume_log) - 1);
     }
+    if (n > MAX_MASINI) n = MAX_MASINI;
 
+    FILE *f = fopen(nume_log, "w");
+    if (!f) { perror("fopen"); return 1; }
+    fclose(f);
+
+    /* Curatare resurse ramase de la o rulare anterioara */
     shm_unlink(SHM_NAME);
-    sem_unlink(MUTEX_NAME);
+    sem_unlink(MTX_NAME);
+    for (int i = 1; i <= n; i++) {
+        char sname[64];
+        nume_sem_masina(i, sname, sizeof(sname));
+        sem_unlink(sname);
+    }
+
+    int fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0666);
+    ftruncate(fd, sizeof(StarePartajata));
+    stare = mmap(NULL, sizeof(StarePartajata), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    memset(stare, 0, sizeof(StarePartajata));
+    clock_gettime(CLOCK_MONOTONIC, &stare->timp_start);
+
+    lacat = sem_open(MTX_NAME, O_CREAT | O_EXCL, 0666, 1);
+
+    srand(seed);
     for (int i = 0; i < n; i++) {
-        char name[64];
-        snprintf(name, sizeof(name), CAR_SEM_FMT, i);
-        sem_unlink(name);
-    }
+        int id = i + 1;
+        char sens;
+        int greutate, sosire_ms, trav_ms;
 
-    int shm_fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0644);
-    if (shm_fd < 0) {
-        perror("shm_open");
-        return 1;
-    }
-    if (ftruncate(shm_fd, sizeof(SharedState)) < 0) {
-        perror("ftruncate");
-        return 1;
-    }
-
-    SharedState *shm = mmap(NULL, sizeof(SharedState), PROT_READ | PROT_WRITE,
-                            MAP_SHARED, shm_fd, 0);
-    if (shm == MAP_FAILED) {
-        perror("mmap");
-        return 1;
-    }
-    memset(shm, 0, sizeof(SharedState));
-    shm->num_cars = n;
-    shm->current_dir = DIR_NONE;
-    clock_gettime(CLOCK_MONOTONIC, &shm->start_time);
-
-    for (int i = 0; i < n; i++) {
-        shm->cars[i].id = i + 1;
-        shm->cars[i].dir = specs[i].dir;
-        shm->cars[i].weight = specs[i].weight;
-        shm->cars[i].state = STATE_INIT;
-    }
-
-    sem_t *mutex = sem_open(MUTEX_NAME, O_CREAT | O_EXCL, 0644, 1);
-    if (mutex == SEM_FAILED) {
-        perror("sem_open mutex");
-        return 1;
-    }
-
-    sem_t *car_sems[MAX_CARS];
-    for (int i = 0; i < n; i++) {
-        char name[64];
-        snprintf(name, sizeof(name), CAR_SEM_FMT, i);
-        car_sems[i] = sem_open(name, O_CREAT | O_EXCL, 0644, 0);
-        if (car_sems[i] == SEM_FAILED) {
-            perror("sem_open car");
-            return 1;
+        if (mod == 1) {
+            sens = (i == 1) ? 'S' : 'N';
+            greutate = 1; sosire_ms = (i == 1) ? 5 : 10; trav_ms = 35;
+        } else if (mod == 2) {
+            sens = 'N';
+            greutate = (i == 3) ? 3 : 1; sosire_ms = (i == 3) ? 5 : 10; trav_ms = 35;
+        } else {
+            sens = (rand() % 2) ? 'N' : 'S';
+            greutate = 1 + rand() % 3;
+            sosire_ms = rand() % 6;
+            trav_ms = 5 + rand() % 26;
         }
-    }
 
-    int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-    if (log_fd < 0) {
-        perror("open log");
-        return 1;
-    }
+        char sname[64];
+        nume_sem_masina(id, sname, sizeof(sname));
+        sem_t *go = sem_open(sname, O_CREAT | O_EXCL, 0666, 0);
+        sem_close(go);
 
-    pid_t pids[MAX_CARS];
-    for (int i = 0; i < n; i++) {
+        dormi_ms(sosire_ms);
         pid_t pid = fork();
-        if (pid < 0) {
-            perror("fork");
-            return 1;
-        }
         if (pid == 0) {
-            car_process(i, shm, mutex, car_sems, log_fd,
-                        specs[i].arrival_ms, specs[i].cross_ms);
+            proces_masina(i, id, sens, greutate, trav_ms);
         }
-        pids[i] = pid;
     }
 
-    for (int i = 0; i < n; i++) {
-        waitpid(pids[i], NULL, 0);
-    }
+    for (int i = 0; i < n; i++)
+        wait(NULL);
 
-    close(log_fd);
-    for (int i = 0; i < n; i++) {
-        char name[64];
-        snprintf(name, sizeof(name), CAR_SEM_FMT, i);
-        sem_close(car_sems[i]);
-        sem_unlink(name);
+    sem_close(lacat);
+    sem_unlink(MTX_NAME);
+    for (int i = 1; i <= n; i++) {
+        char sname[64];
+        nume_sem_masina(i, sname, sizeof(sname));
+        sem_unlink(sname);
     }
-    sem_close(mutex);
-    sem_unlink(MUTEX_NAME);
-    munmap(shm, sizeof(SharedState));
-    close(shm_fd);
+    munmap(stare, sizeof(StarePartajata));
+    close(fd);
     shm_unlink(SHM_NAME);
 
-    printf("V1 (%s) finished. Log saved to %s\n", mode, log_path);
+    printf("Gata. Log salvat in %s\n", nume_log);
     return 0;
 }
